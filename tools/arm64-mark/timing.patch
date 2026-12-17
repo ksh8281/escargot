@@ -1,0 +1,54 @@
+diff --git a/src/runtime/ThreadLocal.cpp b/src/runtime/ThreadLocal.cpp
+index 06a0710ef..a86a71f50 100644
+--- a/src/runtime/ThreadLocal.cpp
++++ b/src/runtime/ThreadLocal.cpp
+@@ -31,0 +32,2 @@
++#include <cstdio>
++#include <time.h>
+@@ -338,0 +341,36 @@ static void genericGCEventListener(GC_EventType evtType)
++    // Timing for the single-isolate workload runner only.
++    static thread_local unsigned long long pre, post, reclaim;
++    static thread_local int marked;
++    auto timestamp = []() -> unsigned long long {
++        struct timespec stamp;
++        clock_gettime(CLOCK_MONOTONIC, &stamp);
++        return static_cast<unsigned long long>(stamp.tv_sec) * 1000000000ULL + stamp.tv_nsec;
++    };
++    auto publish = [&](unsigned long long done) {
++        fprintf(stderr, "STOP_INTERVAL %d %d %llu %llu %llu %llu\n", marked, static_cast<int>(list.isFullGCFlag()), pre, post, reclaim, done);
++        pre = post = reclaim = 0;
++        marked = 0;
++    };
++    switch (evtType) {
++    case GC_EVENT_MARK_START:
++        pre = timestamp();
++        break;
++    case GC_EVENT_MARK_END:
++        post = timestamp();
++        marked = 1;
++        break;
++    case GC_EVENT_MARK_ABANDON:
++        post = timestamp();
++        marked = -1;
++        publish(post);
++        break;
++    case GC_EVENT_RECLAIM_START:
++        reclaim = timestamp();
++        break;
++    case GC_EVENT_RECLAIM_END:
++        publish(timestamp());
++        break;
++    default:
++        break;
++    }
++
+diff --git a/src/shell/Shell.cpp b/src/shell/Shell.cpp
+index 7fd239a2a..588043803 100644
+--- a/src/shell/Shell.cpp
++++ b/src/shell/Shell.cpp
+@@ -39,0 +40 @@
++#include "gc/gc.h"
+@@ -1314,0 +1316 @@ static __attribute__((noinline)) int shellMain(int argc, char* argv[], void* tar
++    fprintf(stderr, "MASTER_MODE initial %d %u %lu %lu %lu %d %lu\n", GC_is_incremental_mode(), GC_get_actual_vdb(), static_cast<unsigned long>(GC_get_gc_no()), static_cast<unsigned long>(GC_get_heap_size()), GC_get_time_limit(), GC_get_max_prior_attempts(), static_cast<unsigned long>(GC_get_free_space_divisor()));
+@@ -1493,0 +1496 @@ static __attribute__((noinline)) int shellMain(int argc, char* argv[], void* tar
++    fprintf(stderr, "MASTER_MODE finish %d %u %lu %lu %lu %d %lu\n", GC_is_incremental_mode(), GC_get_actual_vdb(), static_cast<unsigned long>(GC_get_gc_no()), static_cast<unsigned long>(GC_get_heap_size()), GC_get_time_limit(), GC_get_max_prior_attempts(), static_cast<unsigned long>(GC_get_free_space_divisor()));

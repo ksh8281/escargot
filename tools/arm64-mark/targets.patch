@@ -1,0 +1,83 @@
+diff --git a/mark.c b/mark.c
+index 1793b64d..60a49744 100644
+--- a/mark.c
++++ b/mark.c
+@@ -704,0 +705,39 @@ GC_signal_mark_stack_overflow(mse *msp)
++#if defined(ESCARGOT_USE_32BIT_IN_64BIT)
++GC_INLINE mse *
++GC_push_compressed(ptr_t current, mse *top, mse *limit, ptr_t source,
++                   hdr_cache_entry *hdr_cache)
++{
++#  if defined(LINUX) && defined(HASH_TL) && !defined(COUNT_HDR_CACHE_HITS)
++  word hi = ADDR(current) >> (LOG_BOTTOM_SZ + LOG_HBLKSIZE);
++  const bottom_index *bi = GC_top_index[TL_HASH(hi)];
++  hdr *hhdr = HDR_FROM_BI(bi, current);
++  mse *next;
++
++  /* A compressed reference usually hits the first index entry.  Leave
++   * hash collisions, forwarding blocks and blacklisting to the normal
++   * miss path.  The marker still checks the displacement and mark bit. */
++  if (UNLIKELY(bi->key != hi || IS_FORWARDING_ADDR_OR_NIL(hhdr)
++               || HBLK_IS_FREE(hhdr))) {
++    hhdr = HEADER_CACHE_MISS(current, HCE(current), source);
++    if (hhdr == NULL)
++      return top;
++  }
++  next = GC_ms_push_contents_hdr(current, hhdr, top, limit, source, TRUE);
++  /* Only prefetch objects newly queued for scanning. */
++  if (ADDR_LT((ptr_t)top, (ptr_t)next)) {
++#    if defined(__x86_64__) && !defined(NO_PREFETCH) \
++        && (GC_GNUC_PREREQ(3, 0) || defined(__clang__))
++    __builtin_prefetch(current, 0, 3);
++#    else
++    PREFETCH(current);
++#    endif
++  }
++  return next;
++#  else
++  PREFETCH(current);
++  PUSH_CONTENTS(current, top, limit, source);
++  return top;
++#  endif
++}
++#endif
++
+@@ -759,2 +798,2 @@ GC_mark_from(mse *mark_stack_top, const mse *mark_stack, mse *mark_stack_limit)
+-            PREFETCH(q);
+-            PUSH_CONTENTS(q, mark_stack_top, mark_stack_limit, payload);
++            mark_stack_top = GC_push_compressed(
++                q, mark_stack_top, mark_stack_limit, payload, hdr_cache);
+@@ -782,2 +820,0 @@ GC_mark_from(mse *mark_stack_top, const mse *mark_stack, mse *mark_stack_limit)
+-        if (bitmap->slots == 0)
+-          continue;
+@@ -790,4 +827,2 @@ GC_mark_from(mse *mark_stack_top, const mse *mark_stack, mse *mark_stack_limit)
+-        /* Restrict the single word before scanning, including slots ==
+-         * GC_WORDSZ without ever shifting by the word width. */
+-        bits = GC_COMPRESSED_BITMAP(bitmap)[0]
+-               & ~(~(word)0 << (bitmap->slots - 1) << 1);
++        /* Single-word maps are masked when their descriptor is built. */
++        bits = GC_COMPRESSED_BITMAP(bitmap)[0];
+@@ -810 +845 @@ GC_mark_from(mse *mark_stack_top, const mse *mark_stack, mse *mark_stack_limit)
+-          if (slot == bitmap->tagged_slot)
++          if (UNLIKELY(slot == bitmap->tagged_slot))
+@@ -818,2 +853,2 @@ GC_mark_from(mse *mark_stack_top, const mse *mark_stack, mse *mark_stack_limit)
+-            PREFETCH(q);
+-            PUSH_CONTENTS(q, mark_stack_top, mark_stack_limit, source);
++            mark_stack_top = GC_push_compressed(
++                q, mark_stack_top, mark_stack_limit, source, hdr_cache);
+diff --git a/typd_mlc.c b/typd_mlc.c
+index 40353d52..54702718 100644
+--- a/typd_mlc.c
++++ b/typd_mlc.c
+@@ -359 +359,4 @@ GC_make_compressed_bitmap_descriptor_inner(size_t object_size,
+-  if (slots != 0)
++  /* The immutable single-word map is consumed on every object visit.
++   * Drop bits outside its declared width once, including the empty map.
++   * Multiword maps retain the existing bounded scan. */
++  if (slots != 0) {
+@@ -360,0 +364,5 @@ GC_make_compressed_bitmap_descriptor_inner(size_t object_size,
++    if (slots < GC_WORDSZ)
++      result->bits[0] &= ((word)1 << slots) - 1;
++  } else {
++    result->bits[0] = 0;
++  }
