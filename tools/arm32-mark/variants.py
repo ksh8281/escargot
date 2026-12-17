@@ -1,95 +1,36 @@
-"""Native ARM32 mark-loop alternatives for a single pinned source revision."""
+"""Restore the exact GCutil review sources over the engine's pinned checkout."""
+import hashlib
+from pathlib import Path
+import re
 
-VARIANTS = {
-    'base': '',
-    'bounds': 'bounds',
-    'core': 'push bounds',
-    'forward': 'push bounds index simple',
-    'straight': 'push bounds simple',
-    'pinned': 'push bounds once',
-    'local': 'push bounds local',
-    'linear': 'push bounds simple once',
-    'direct': 'push bounds index simple once',
-    'refill': 'push bounds refill once',
-    'inputs': 'push bounds noback noscan',
-    'reuse': 'push bounds descr',
-    'resident': 'push bounds once descr',
-    'scan': 'push bounds simple once descr',
-    'length': 'push bounds noback',
-    'range': 'bounds once',
-}
+HERE = Path(__file__).resolve().parent
+VARIANTS = {'base': '85632a499a588af6eee2c3b98032523f3848ffe1', 'native': '65c1ca6c3d3fe11efb373f3ed7e23a5015b36a68'}
 
 
-def replace_one(text, before, after):
-    assert text.count(before) == 1, before
-    return text.replace(before, after)
+def git_blob(lines):
+    raw = ''.join(lines).encode()
+    return hashlib.sha1(f'blob {len(raw)}\0'.encode() + raw).hexdigest()
 
 
-def variant(options, mark, pmark, hdrs):
-    opt = set(options.split())
-    if 'push' in opt:
-        pmark = replace_one(pmark, '    {\n      mse *next = mark_stack_top + 1;',
-                            '#endif\n#if defined(ARM32) || defined(ESCARGOT_USE_32BIT_IN_64BIT)\n'
-                            '    {\n      mse *next = mark_stack_top + 1;')
-    if 'bounds' in opt:
-        lower = '  ptr_t least_ha = (ptr_t)GC_least_plausible_heap_addr;'
-        upper = '  ptr_t greatest_ha = (ptr_t)GC_greatest_plausible_heap_addr;'
-        limits = ('\n  word low = ADDR(least_ha) + 1;'
-                  '\n  word span = ADDR_LT(least_ha, greatest_ha) ? ADDR(greatest_ha) - low : 0;')
-        for pair in (lower + '\n' + upper, upper + '\n' + lower):
-            mark = mark.replace(pair, pair + limits, 1)
-        for q in ['q', 'deferred']:
-            mark = mark.replace(f'ADDR_LT(least_ha, {q}) && ADDR_LT({q}, greatest_ha)',
-                                f'ADDR({q}) - low < span')
-    if 'simple' in opt:
-        guard = '#if !defined(SMALL_CONFIG) && !(defined(E2K) && defined(USE_PTR_HWTAG))'
-        assert mark.count(guard) == 2
-        mark = mark.replace(guard, '#if !defined(ARM32)')
-    if 'noscan' in opt:
-        mark = mark.replace('PREFETCH(current_p + PREF_DIST * CACHE_LINE_SIZE);', '')
-    if 'index' in opt:
-        start = hdrs.index('#define HC_GET_HDR(p, hhdr, source)')
-        end = hdrs.index('typedef struct bi {', start)
-        hdrs = hdrs[:start] + r'''#define HC_GET_HDR(p, hhdr, source)                                  \
-  {                                                                \
-    hhdr = HDR(p);                                                 \
-    if (UNLIKELY(IS_FORWARDING_ADDR_OR_NIL(hhdr) || HBLK_IS_FREE(hhdr))) { \
-      hhdr = HEADER_CACHE_MISS(p, HCE(p), source);                 \
-      if (hhdr == NULL)                                            \
-        break;                                                     \
-    }                                                              \
-  }
-
-''' + hdrs[end:]
-    if 'refill' in opt:
-        assert 'index' not in opt
-        hdrs = replace_one(hdrs, '    } else {                                       \\\n      hhdr = HEADER_CACHE_MISS(p, hce, source);',
-                           r'''    } else if (!IS_FORWARDING_ADDR_OR_NIL((hhdr = HDR(p))) \
-               && !HBLK_IS_FREE(hhdr)) {                    \
-      hce->block_addr = ADDR(p) >> LOG_HBLKSIZE;            \
-      hce->hce_hdr = hhdr;                                  \
-    } else {                                                \
-      hhdr = HEADER_CACHE_MISS(p, hce, source);''')
-    if 'once' in opt or 'local' in opt:
-        # Resolve the thread-local table once. Compare a C spill with a register.
-        at = 'index' in opt
-        obj = 'GC_top_index' if at else 'GC_hdr_cache'
-        typ = 'bottom_index *' if at else 'hdr_cache_entry'
-        name = 'table' if at else 'hdr_cache'
-        args = ('hdr_cache_entry *const hdr_cache = GC_hdr_cache; ' if at else '')
-        if 'local' in opt:
-            args += f'{typ} *volatile saved_base = {obj}; {typ} *const {name} = saved_base'
-        else:
-            args += f'{typ} *{name} = {obj}; __asm__("" : "+r" ({name}))'
-        hdrs = replace_one(hdrs, 'DECLARE_HDR_CACHE hdr_cache_entry *const hdr_cache = GC_hdr_cache',
-                            'DECLARE_HDR_CACHE ' + args)
-        if at:
-            hdrs = replace_one(hdrs, 'hhdr = HDR(p);',
-                                'hhdr = HDR_FROM_BI(table[ADDR(p) >> (LOG_BOTTOM_SZ + LOG_HBLKSIZE)], p);')
-    if 'noback' in opt:
-        mark = mark.replace('PREFETCH(limit - PREF_DIST * CACHE_LINE_SIZE);', '')
-    if 'descr' in opt:
-        pmark = replace_one(pmark, '  if (!IS_PTRFREE(hhdr)) {',
-                            '  word encoded = hhdr->hb_descr;\n  if (encoded != 0) {')
-        pmark = pmark.replace('next->mse_descr = hhdr->hb_descr;', 'next->mse_descr = encoded;')
-    return mark, pmark, hdrs
+def apply_review(root):
+    # The build container has neither git nor patch. Apply the zero-context
+    # source delta and require both blob IDs recorded by git diff --full-index.
+    delta = (HERE / 'native.patch').read_text()
+    for change in delta.split('diff --git ')[1:]:
+        before, after = re.search(r'^index (\w+)\.\.(\w+) ', change, re.M).groups()
+        name = re.search(r'^\+\+\+ b/(.*)$', change, re.M)[1]
+        assert name in {'mark.c', 'typd_mlc.c', 'include/private/gc_pmark.h',
+                        'include/private/gc_hdrs.h'}
+        path = root / name
+        lines = path.read_text().splitlines(keepends=True)
+        assert git_blob(lines) == before
+        edits = re.split(r'(?m)^@@ -(\d+)(?:,(\d+))? \+[^\n]*\n', change)
+        for i in range(len(edits) - 3, 0, -3):
+            count = int(edits[i+1] or 1)
+            index = int(edits[i]) - int(count > 0)
+            chunk = edits[i+2].splitlines(keepends=True)
+            removed = [line[1:] for line in chunk if line.startswith('-')]
+            assert removed == lines[index:index+count]
+            lines[index:index+count] = [line[1:] for line in chunk if line.startswith('+')]
+        assert git_blob(lines) == after
+        path.write_text(''.join(lines))

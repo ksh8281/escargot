@@ -1,4 +1,4 @@
-"""Compile the alternative marker objects inside the existing ARMv7 build."""
+"""Compare complete GCutil builds with identical ARMv7 engine objects."""
 import hashlib
 import json
 from pathlib import Path
@@ -9,7 +9,7 @@ import subprocess as sp
 import sys
 import tempfile
 
-from variants import VARIANTS, variant
+from variants import VARIANTS, apply_review
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -47,7 +47,7 @@ def add_timing(path, out):
     return new
 
 
-def compile_one(path, overlay, out):
+def compile_one(path, overlay, out, flags=()):
     item = next(x for x in COMMANDS if Path(x['file']).resolve() == path)
     cmd = shlex.split(item['command'])
     cmd = [v.replace(str(GC), str(overlay)) for v in cmd[:cmd.index('-o')]]
@@ -58,7 +58,7 @@ def compile_one(path, overlay, out):
         src = add_timing(path, out)
         cmd += ['-I', str(path.parent)]
     obj = out / (src.name + '.o')
-    sp.run([*cmd, '-o', obj, '-c', src], cwd=item['directory'], check=True)
+    sp.run([*cmd, *flags, '-o', obj, '-c', src], cwd=item['directory'], check=True)
     return obj
 
 
@@ -73,8 +73,9 @@ def link_command():
 def compile_all(temp):
     overlay = temp / 'gc'
     shutil.copytree(GC, overlay, ignore=shutil.ignore_patterns('.git'))
-    files = [overlay / f for f in ('mark.c', 'include/private/gc_pmark.h', 'include/private/gc_hdrs.h')]
-    sources = [path.read_text() for path in files]
+    sources = [Path(item['file']) for item in COMMANDS if Path(item['file']).parent == GC]
+    files = [overlay / f for f in ('mark.c', 'typd_mlc.c', 'include/private/gc_pmark.h',
+                                   'include/private/gc_hdrs.h')]
     base_cmd = link_command()
     link_shell = next(x for x in base_cmd if x.endswith('/Shell.cpp.o'))
     gc_lib = next(x for x in base_cmd if x.endswith('/libgc-lib.a'))
@@ -85,33 +86,50 @@ def compile_all(temp):
     timed_lib = temp / shell_lib
     shutil.copyfile(BUILD / shell_lib, timed_lib)
     sp.run([ar, 'rs', timed_lib, events], check=True)
+    # In the optional diagnostic build retain the upstream quarter-of-maps
+    # budget, capped at 65536. The stock binaries use the existing limit.
+    vm_limit = int(Path('/proc/sys/vm/max_map_count').read_text())
+    budget = min(65536, vm_limit // 4)
     records = {}
-    for name, opt in VARIANTS.items():
-        for file, code in zip(files, variant(opt, *sources)):
-            file.write_text(code)
-        mark = compile_one(GC / 'mark.c', overlay, temp)
-        typed = compile_one(GC / 'typd_mlc.c', overlay, temp)
-        archive = temp / 'libgc-lib.a'
-        shutil.copyfile(BUILD / gc_lib, archive)
-        sp.run([ar, 'rs', archive, mark, typed], check=True)
-        disasm = sp.check_output([dump, '-dr', '--disassemble=GC_mark_from', mark], text=True)
-        (OUT / (name + '.asm')).write_text(disasm)
-        record = {'changes': opt, 'files': {path.name: digest(path) for path in files}}
-        for timed in (True, False):
-            cmd = list(base_cmd)
-            cmd[cmd.index(gc_lib)] = str(archive)
-            if timed:
-                cmd[cmd.index(shell_lib)] = str(timed_lib)
-                cmd[cmd.index(link_shell)] = str(shell)
-            binary = temp / 'engine'
-            cmd[cmd.index('-o')+1] = str(binary)
-            sp.run(cmd, cwd=BUILD, check=True)
-            exe = OUT / (name + ('-timed' if timed else '-release'))
-            sp.run([strip, '-o', exe, binary], check=True)
-            exe.chmod(0o755)
-            record[exe.name] = digest(exe)
+    members = sp.check_output([ar, 't', BUILD / gc_lib], text=True).splitlines()
+    assert sorted(path.name + '.o' for path in sources) == sorted(members)
+    for name, revision in VARIANTS.items():
+        if name == 'native':
+            apply_review(overlay)
+        record = {'revision': revision, 'objects': len(sources), 'vm_limit': vm_limit,
+                  'files': {path.name: digest(path) for path in files}}
+        for extended in (False, True):
+            if extended and budget <= 16384:
+                continue
+            flags = []
+            if extended:
+                record['diagnostic_budget'] = budget
+                flags.append(f'-DGC_UNMAPPED_REGIONS_SOFT_LIMIT={budget}')
+            objects = [compile_one(path, overlay, temp, flags) for path in sources]
+            archive = temp / 'libgc-lib.a'
+            shutil.copyfile(BUILD / gc_lib, archive)
+            sp.run([ar, 'rs', archive, *objects], check=True)
+            assert sp.check_output([ar, 't', archive], text=True).splitlines() == members
+            if not extended:
+                disasm = sp.check_output([dump, '-dr', '--disassemble=GC_mark_from',
+                                          temp / 'mark.c.o'], text=True)
+                (OUT / (name + '.asm')).write_text(disasm)
+            for suffix in (['diagnostic'] if extended else ['timed', 'release', 'observed']):
+                cmd = list(base_cmd)
+                cmd[cmd.index(gc_lib)] = str(archive)
+                if suffix == 'timed':
+                    cmd[cmd.index(shell_lib)] = str(timed_lib)
+                if suffix != 'release':
+                    cmd[cmd.index(link_shell)] = str(shell)
+                binary = temp / 'engine'
+                cmd[cmd.index('-o')+1] = str(binary)
+                sp.run(cmd, cwd=BUILD, check=True)
+                exe = OUT / f'{name}-{suffix}'
+                sp.run([strip, '-o', exe, binary], check=True)
+                exe.chmod(0o755)
+                record[exe.name] = digest(exe)
         records[name] = record
-        print('ARM32 variant', name, opt, flush=True)
+        print('ARM32 variant', name, revision, flush=True)
     (OUT / 'builds.json').write_text(json.dumps(records, indent=2) + '\n')
 
 
