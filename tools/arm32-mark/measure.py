@@ -6,6 +6,7 @@ from pathlib import Path
 import random
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import tempfile
@@ -87,7 +88,7 @@ def read_times(text, mode, expected):
     assert sum(ev[0] == 1 for ev in events) == b[2] - a[2]
     ms = [(ev[3] - ev[2]) / 1e6 for ev in events]
     assert ms and min(ms) >= 0
-    return dict(mark_ms=sum(ms), events=len(ms), completed=b[2]-a[2],
+    return dict(js_ms=found['ms'], mark_ms=sum(ms), events=len(ms), completed=b[2]-a[2],
                 vdb=a[1], max_ms=max(ms), hash=found['hash'], tail=found['tail'])
 
 
@@ -111,12 +112,27 @@ def measure(work, block, tag, mode, case, script, expected):
                BENCH_PAD='x' * (32 * block))
     env['LD_LIBRARY_PATH'] = RUNTIME
     print('START', key, flush=True)
-    begin = time.monotonic()
     with (REPORT / (key + '.log')).open('w') as out:
-        subprocess.run(['taskset', '-c', CPU, LOADER, '--library-path', RUNTIME, exe, flag, script], env=env,
-                       cwd=WTB if case == 'wtb' else work, stdin=subprocess.DEVNULL,
-                       stdout=out, stderr=subprocess.STDOUT, timeout=750, check=True)
-    row = dict(block=block, tag=tag, mode=mode, case=case, seconds=time.monotonic()-begin)
+        cmd = ['taskset', '-c', CPU, LOADER, '--library-path', RUNTIME, exe, flag, script]
+        begin = time.monotonic()
+        with subprocess.Popen(cmd, env=env, cwd=WTB if case == 'wtb' else work,
+                              stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT) as proc:
+            # Wait for exit directly, without the polling delay of a timed wait.
+            signal.alarm(750)
+            try:
+                _, status, usage = os.wait4(proc.pid, 0)
+                duration = time.monotonic() - begin
+                proc.returncode = os.waitstatus_to_exitcode(status)
+            except BaseException:
+                proc.kill()
+                raise
+            finally:
+                signal.alarm(0)
+            if proc.returncode:
+                raise subprocess.CalledProcessError(proc.returncode, cmd)
+    row = dict(block=block, tag=tag, mode=mode, case=case, seconds=duration,
+               cpu_seconds=usage.ru_utime+usage.ru_stime, user_seconds=usage.ru_utime,
+               sys_seconds=usage.ru_stime, minflt=usage.ru_minflt, maxrss=usage.ru_maxrss)
     text = (REPORT / (key + '.log')).read_text()
     if case == 'wtb':
         values = re.findall(r'^\s*([a-z0-9-]+):\s*([\d.]+)\s+runs/s', text, re.M)
@@ -131,7 +147,12 @@ def measure(work, block, tag, mode, case, script, expected):
     return row
 
 
+def timeout(signum, frame):
+    raise TimeoutError('benchmark exceeded 750 seconds')
+
+
 def main():
+    signal.signal(signal.SIGALRM, timeout)
     assert os.environ['BENCHMARK_ARCHITECTURE'] == 'arm32'
     records = json.loads((BIN / 'builds.json').read_text())
     for tag, item in records.items():
@@ -164,17 +185,22 @@ def main():
                            and r['mode'] == mode] for b in range(4)]
                 summary[tag][mode] = {
                     k: statistics.geometric_mean(sum(x[k] for x in group) for group in groups)
-                    for k in ('mark_ms', 'seconds', 'events')}
+                    for k in ('mark_ms', 'js_ms', 'seconds', 'events')}
         (REPORT / 'screen.json').write_text(json.dumps(summary, indent=2))
+
         def rank(tag):
             return sum(summary[tag][m][k]/summary['base'][m][k]
-                       for m in ('mprotect', 'default') for k in ('seconds','mark_ms'))
-        lead = min((t for t in records if t != 'base'), key=rank)
-        print('Graph leader', lead, 'total seconds', time.monotonic()-start, flush=True)
+                       for m in ('mprotect', 'default') for k in ('js_ms', 'mark_ms'))
+
+        lead = min((t for t in records if t not in ('base', 'core')), key=rank)
+        print('Graph challenger', lead, 'total seconds', time.monotonic()-start, flush=True)
         wtb = wtb_input(work)
-        for mode in ('mprotect', 'default'):
-            for block in range(2):
-                for tag in (['base', lead] if block == 0 else [lead, 'base']):
+        for mode, pairs in (('mprotect', 4), ('default', 2)):
+            for block in range(pairs):
+                order = ['base', 'core', lead] if block < 2 else ['core', lead, 'base']
+                if block % 2:
+                    order.reverse()
+                for tag in order:
                     measure(work, block, tag, mode, 'wtb', wtb, None)
 
 

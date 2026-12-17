@@ -2,19 +2,21 @@
 
 VARIANTS = {
     'base': '',
-    'push': 'push',
     'bounds': 'bounds',
-    'index': 'index',
-    'late': 'late',
-    'simple': 'simple',
     'core': 'push bounds',
-    'indexed': 'push bounds index',
-    'queued': 'push bounds index late',
     'forward': 'push bounds index simple',
-    'sparse': 'push bounds index simple gaps',
-    'compact': 'push bounds index simple gaps late',
-    'cached': 'push bounds simple gaps',
-    'no_stream': 'push bounds index simple gaps noscan',
+    'straight': 'push bounds simple',
+    'pinned': 'push bounds once',
+    'local': 'push bounds local',
+    'linear': 'push bounds simple once',
+    'direct': 'push bounds index simple once',
+    'refill': 'push bounds refill once',
+    'inputs': 'push bounds noback noscan',
+    'reuse': 'push bounds descr',
+    'resident': 'push bounds once descr',
+    'scan': 'push bounds simple once descr',
+    'length': 'push bounds noback',
+    'range': 'bounds once',
 }
 
 
@@ -45,12 +47,6 @@ def variant(options, mark, pmark, hdrs):
         mark = mark.replace(guard, '#if !defined(ARM32)')
     if 'noscan' in opt:
         mark = mark.replace('PREFETCH(current_p + PREF_DIST * CACHE_LINE_SIZE);', '')
-    if 'gaps' in opt:
-        mark = replace_one(mark, '''          if ((descr & SIGNB) == 0)
-            continue;''',
-                           '''          unsigned skip = (unsigned)__builtin_clz((unsigned)descr);
-          current_p += PTRS_TO_BYTES(skip);
-          descr <<= skip;''')
     if 'index' in opt:
         start = hdrs.index('#define HC_GET_HDR(p, hhdr, source)')
         end = hdrs.index('typedef struct bi {', start)
@@ -65,10 +61,35 @@ def variant(options, mark, pmark, hdrs):
   }
 
 ''' + hdrs[end:]
-    if 'late' in opt:
-        for x in ('q', 'deferred'):
-            mark = mark.replace(f'PREFETCH({x});', '')
-        pmark = replace_one(pmark, '    hdr *my_hhdr;', '    mse *prev_top = mark_stack_top; \\\n    hdr *my_hhdr;')
-        pmark = replace_one(pmark, '  } while (0)\n\n/* Set mark bit, exit',
-                            '    if (ADDR_LT((ptr_t)prev_top, (ptr_t)mark_stack_top)) PREFETCH(current); \\\n  } while (0)\n\n/* Set mark bit, exit')
+    if 'refill' in opt:
+        assert 'index' not in opt
+        hdrs = replace_one(hdrs, '    } else {                                       \\\n      hhdr = HEADER_CACHE_MISS(p, hce, source);',
+                           r'''    } else if (!IS_FORWARDING_ADDR_OR_NIL((hhdr = HDR(p))) \
+               && !HBLK_IS_FREE(hhdr)) {                    \
+      hce->block_addr = ADDR(p) >> LOG_HBLKSIZE;            \
+      hce->hce_hdr = hhdr;                                  \
+    } else {                                                \
+      hhdr = HEADER_CACHE_MISS(p, hce, source);''')
+    if 'once' in opt or 'local' in opt:
+        # Resolve the thread-local table once. Compare a C spill with a register.
+        at = 'index' in opt
+        obj = 'GC_top_index' if at else 'GC_hdr_cache'
+        typ = 'bottom_index *' if at else 'hdr_cache_entry'
+        name = 'table' if at else 'hdr_cache'
+        args = ('hdr_cache_entry *const hdr_cache = GC_hdr_cache; ' if at else '')
+        if 'local' in opt:
+            args += f'{typ} *volatile saved_base = {obj}; {typ} *const {name} = saved_base'
+        else:
+            args += f'{typ} *{name} = {obj}; __asm__("" : "+r" ({name}))'
+        hdrs = replace_one(hdrs, 'DECLARE_HDR_CACHE hdr_cache_entry *const hdr_cache = GC_hdr_cache',
+                            'DECLARE_HDR_CACHE ' + args)
+        if at:
+            hdrs = replace_one(hdrs, 'hhdr = HDR(p);',
+                                'hhdr = HDR_FROM_BI(table[ADDR(p) >> (LOG_BOTTOM_SZ + LOG_HBLKSIZE)], p);')
+    if 'noback' in opt:
+        mark = mark.replace('PREFETCH(limit - PREF_DIST * CACHE_LINE_SIZE);', '')
+    if 'descr' in opt:
+        pmark = replace_one(pmark, '  if (!IS_PTRFREE(hhdr)) {',
+                            '  word encoded = hhdr->hb_descr;\n  if (encoded != 0) {')
+        pmark = pmark.replace('next->mse_descr = hhdr->hb_descr;', 'next->mse_descr = encoded;')
     return mark, pmark, hdrs
